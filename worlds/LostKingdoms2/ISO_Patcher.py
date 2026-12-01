@@ -38,26 +38,49 @@ def copy_file(source_path, destination_path):
 
 class ISOPatcher:
     # --- Code cave configuration ---
-    # Lives inside gTRKInterruptVectorTable (0x800033FC-0x80005330), a
-    # MetroTRK debugger-support structure that's mostly unpopulated in a
-    # retail build - part of the DOL's existing text[0] section, so it's
-    # loaded reliably by every boot path (including Dolphin's fast/HLE boot,
-    # which does NOT load newly-registered DOL sections - confirmed after
-    # several failed attempts at that approach). No DOL header changes are
-    # needed since nothing new is being registered.
-    CAVE_RAM_ADDR = 0x800033FC  # gTRKInterruptVectorTable's own true start
-    CAVE_SIZE = 0x1F34  # 7988 bytes - the table's full size
-    # (0x800033FC-0x80005330). Standard default as of this revision:
-    # confirmed via an in-game boot test that the back portion
-    # (0x80004B30 onward, the original 1200-byte cave's own start) boots
-    # and plays completely normally when overwritten, despite containing
-    # non-zero, genuine MetroTRK debug-structure data - this data is boot-
-    # time-populated but never read by any code path during normal
-    # retail gameplay (confirmed via an exhaustive symbol/address search
-    # of the decompiled source finding zero references anywhere in this
-    # entire range). The earlier portion (0x800033FC-0x80004B30) hasn't
-    # been separately boot-tested, but is the same kind of structure and
-    # accepted as equally safe going forward per explicit user decision.
+    # The cave is a DOL text section of our own, created by
+    # create_cave_section() at patch time and loaded by the apploader like
+    # any other section. It sits immediately above the 64KB main stack, at
+    # the bottom of what the heap would otherwise have used, and ArenaLo is
+    # moved above it so the heap never allocates over it.
+    #
+    # This replaces the old cave inside gTRKInterruptVectorTable
+    # (0x800033FC-0x80005330, 7988 bytes), which was free but fixed and
+    # far too small - three mechanics together barely fit. A new section
+    # costs 256KB of the 20MB arena (1.25%) and can be grown by editing
+    # CAVE_SIZE alone.
+    #
+    # An earlier attempt at a new section was abandoned on the belief that
+    # Dolphin's fast/HLE boot does not load newly-registered sections. That
+    # was wrong: it does. The section WAS being loaded and then immediately
+    # allocated over, because ArenaLo had not been moved - indistinguishable
+    # from never loading unless you look within the first frames. Confirmed
+    # in-game: with the arena moved, the section's contents survive boot and
+    # stay intact through play.
+    #
+    # 0x802FCB40 is the first 32-byte boundary above the stack, and is also
+    # exactly where vanilla's own ArenaLo lands (OSInit rounds 0x802FCB38 up
+    # at 0x800F1DA8), so the heap shifts up by exactly CAVE_SIZE and nothing
+    # below it moves at all. Every static address - DOL text, data and bss -
+    # is completely unaffected.
+    CAVE_RAM_ADDR = 0x802FCB40
+    CAVE_SIZE = 0x40000  # 256KB
+
+    # --- OSInit's ArenaLo setup, patched by _move_arena_lo() ---
+    # 0x800F1D84 is a `bne` that skips the override block. Turning it into an
+    # unconditional branch to 0x800F1DA0 takes the override on every boot
+    # path AND jumps over a `lwz` on a pointer the skipped branches were
+    # null-checking - safer than NOPing the tests individually.
+    #
+    # The vanilla words are checked before anything is written, so a
+    # different revision or region fails loudly instead of corrupting OSInit.
+    _ARENA_BRANCH_ADDR = 0x800F1D84
+    _ARENA_BRANCH_VANILLA = 0x40820030   # bne 0x800f1db4
+    _ARENA_BRANCH_PATCHED = 0x4800001C   # b   0x800f1da0
+    _ARENA_LIS_ADDR = 0x800F1DA0
+    _ARENA_LIS_VANILLA = 0x3C608030      # lis  r3,0x8030
+    _ARENA_ADDI_ADDR = 0x800F1DA4
+    _ARENA_ADDI_VANILLA = 0x3863CB38     # addi r3,r3,-13512  -> 0x802FCB38
 
     def __init__(self, iso_path: str):
         self.iso_path = iso_path
@@ -201,20 +224,143 @@ class ISOPatcher:
     # ------------------------------------------------------------------
     # Code cave management
     # ------------------------------------------------------------------
+    def create_cave_section(self, ram_addr: int = None, size: int = None) -> int:
+        """Register a new DOL text section to hold the code cave.
+
+        Must run BEFORE register_cave(), which resolves the cave's address
+        through the section table, and before any mechanic allocates disc
+        data - the section's bytes come out of the same disc-padding
+        allocator, so whichever runs first gets the lower offset.
+
+        Three things happen here:
+
+          1. The section's bytes are reserved via alloc_disc_data(). This is
+             deliberate rather than picking a raw offset: the padding past
+             the FST is ALSO where mechanics park their lookup tables, and
+             two independent allocators pointed at the same 392MB would
+             eventually overlap. One allocator, one cursor, no collisions.
+
+          2. A free text slot gets the section's file offset, load address
+             and size, and the cached header lists are re-read so
+             ram_to_iso() can resolve addresses inside it.
+
+          3. ArenaLo moves above the section so the heap starts after it.
+
+        A DOL has no stored length - the apploader reads each section
+        independently at dol_offset + section_file_offset - so the section's
+        bytes do NOT have to sit next to the rest of the DOL. That matters
+        on this image, where the FST begins at the exact byte the DOL ends.
+
+        Returns the text slot index used.
+        """
+        ram_addr = self.CAVE_RAM_ADDR if ram_addr is None else ram_addr
+        size = self.CAVE_SIZE if size is None else size
+
+        if ram_addr % 32 or size % 32:
+            raise ValueError(
+                f"Cave address and size must both be 32-byte aligned "
+                f"(got {hex(ram_addr)}, {hex(size)}); the apploader reads "
+                f"sections in 32-byte units."
+            )
+
+        slot = next((i for i in range(7)
+                     if self.text_sizes[i] == 0 and self.text_offsets[i] == 0), None)
+        if slot is None:
+            raise RuntimeError(
+                "No free text slot in the DOL header - all 7 are in use. "
+                "A DOL cannot hold more text sections than that."
+            )
+
+        # Validate OSInit BEFORE anything is written. The arena patch is the
+        # step most likely to reject an unexpected ISO, and discovering that
+        # after the header slot is filled leaves a half-registered section
+        # behind - which, on a retry, looks like a second cave pointing at
+        # the same bytes.
+        self._check_arena_patchable()
+
+        iso_offset = self.alloc_disc_data(size)
+        self.write_disc_data(iso_offset, b"\x00" * size)
+
+        file_offset = iso_offset - self.dol_offset
+        if file_offset <= 0:
+            raise RuntimeError(
+                f"Section bytes at {hex(iso_offset)} are before the DOL at "
+                f"{hex(self.dol_offset)}; a section's file offset is relative "
+                f"to the DOL and cannot be negative."
+            )
+
+        d = self.dol_offset
+        self._write_u32(d + 0x00 + slot * 4, file_offset)
+        self._write_u32(d + 0x48 + slot * 4, ram_addr)
+        self._write_u32(d + 0x90 + slot * 4, size)
+        self._read_headers()  # refresh the cached lists ram_to_iso() reads
+
+        self._move_arena_lo(ram_addr + size)
+
+        logger.info(
+            f"Created cave section text{slot}: RAM {hex(ram_addr)}-"
+            f"{hex(ram_addr + size)} ({size} bytes), disc offset "
+            f"{hex(iso_offset)}, DOL file offset {hex(file_offset)}"
+        )
+        return slot
+
+    def _check_arena_patchable(self):
+        """Confirm OSInit holds the three vanilla words _move_arena_lo rewrites.
+
+        Separate from the patch itself so create_cave_section() can fail
+        before it has written anything at all.
+        """
+        for addr, expected in (
+            (self._ARENA_BRANCH_ADDR, self._ARENA_BRANCH_VANILLA),
+            (self._ARENA_LIS_ADDR, self._ARENA_LIS_VANILLA),
+            (self._ARENA_ADDI_ADDR, self._ARENA_ADDI_VANILLA),
+        ):
+            found = self._read_u32(self.ram_to_iso(addr))
+            if found != expected:
+                raise RuntimeError(
+                    f"OSInit at {hex(addr)} holds {found:#010x}, expected "
+                    f"{expected:#010x}. Either this ISO is not the revision "
+                    f"these arena patches were derived from, or it has already "
+                    f"been patched - refusing to continue, because getting "
+                    f"ArenaLo wrong corrupts the heap."
+                )
+
+    def _move_arena_lo(self, new_lo: int):
+        """Patch OSInit so the heap starts at new_lo instead of 0x802FCB38.
+
+        Without this the section loads correctly and is then immediately
+        allocated over, which looks exactly like the section never loading.
+        """
+        if new_lo % 32:
+            raise ValueError(f"ArenaLo {hex(new_lo)} must be 32-byte aligned")
+
+        self._check_arena_patchable()
+
+        # addi sign-extends its immediate, so a low half with bit 15 set
+        # needs the high half to carry. 0x8033CB40 is exactly such a value.
+        low = new_lo & 0xFFFF
+        high = ((new_lo >> 16) + (1 if low & 0x8000 else 0)) & 0xFFFF
+        simm = low - 0x10000 if low & 0x8000 else low
+        if (high << 16) + simm != new_lo:
+            raise RuntimeError(
+                f"lis/addi split for ArenaLo {hex(new_lo)} reconstructs as "
+                f"{hex((high << 16) + simm)}"
+            )
+
+        self.patch_word(self._ARENA_BRANCH_ADDR, self._ARENA_BRANCH_PATCHED)
+        self.patch_word(self._ARENA_LIS_ADDR, (15 << 26) | (3 << 21) | high)
+        self.patch_word(self._ARENA_ADDI_ADDR, (14 << 26) | (3 << 21) | (3 << 16) | low)
+        logger.info(f"ArenaLo moved to {hex(new_lo)} (heap now starts above the cave)")
+
     def register_cave(self, ram_addr: int = None, size: int = None):
         """
-        Points the cave bookkeeping at CAVE_RAM_ADDR/CAVE_SIZE - the full
-        gTRKInterruptVectorTable, part of the DOL's existing text[0]
-        section. Nothing is written to the DOL header since no new
-        section is added.
+        Points the cave bookkeeping at CAVE_RAM_ADDR/CAVE_SIZE - the DOL
+        text section created by create_cave_section(), which must already
+        have run (ram_to_iso cannot resolve the address otherwise).
 
-        Logs a warning (not a hard failure) if the target range isn't
-        genuinely all zeros in the clean ISO, as a heads-up against a
-        differing game revision/region. This is a warning rather than a
-        blocking error because the table is known, confirmed-safe to
-        overwrite even where non-zero (boot-tested): it holds genuine,
-        boot-time-populated MetroTRK debug-structure data that's never
-        read by any code path during normal retail gameplay.
+        The region is freshly zero-filled by create_cave_section(), so the
+        check below should always pass; it is kept as a cheap guard against
+        the section having been pointed somewhere unexpected.
         """
         ram_addr = self.CAVE_RAM_ADDR if ram_addr is None else ram_addr
         size = self.CAVE_SIZE if size is None else size
@@ -227,17 +373,16 @@ class ISOPatcher:
             logger.warning(
                 f"Cave region {hex(ram_addr)}-{hex(ram_addr + size)} is not all zeros "
                 f"(first non-zero byte at offset {hex(first_bad)}, value {existing[first_bad]:#04x}). "
-                f"This is expected for gTRKInterruptVectorTable (genuine, boot-time-populated debug "
-                f"data, confirmed safe to overwrite) - only worth double-checking if this ISO is a "
-                f"different revision/region than previously verified."
+                f"create_cave_section() zero-fills this region, so this means something "
+                f"else has already written here - check the disc data allocator."
             )
 
         self.cave_ram_start = ram_addr
         self.cave_ram_end = ram_addr + size
         self.cave_cursor = ram_addr
 
-        logger.info(f"Using existing cave: RAM {hex(ram_addr)}-{hex(ram_addr + size)} "
-              f"(inside gTRKInterruptVectorTable, no new DOL section)")
+        logger.info(f"Using cave: RAM {hex(ram_addr)}-{hex(ram_addr + size)} "
+              f"({size} bytes, in our own DOL text section)")
 
     def alloc_cave(self, size: int) -> int:
         """Simple bump allocator within the registered cave. Returns a RAM address."""
@@ -253,8 +398,9 @@ class ISOPatcher:
             raise RuntimeError(
                 f"Code cave exhausted: requested {size} bytes but only {remaining} bytes "
                 f"remain ({used}/{total} bytes already used, over by {over_by} bytes). "
-                f"The cave lives inside gTRKInterruptVectorTable (a fixed, already-mapped "
-                f"gap) - it can't just be made bigger."
+                f"Unlike the old TRK cave this CAN be made bigger - raise "
+                f"ISOPatcher.CAVE_SIZE (and DISC_DATA_SIZE to match); the only cost "
+                f"is heap, which the arena has ~20MB of."
             )
         self.cave_cursor += size
         return addr
@@ -265,11 +411,15 @@ class ISOPatcher:
     # ------------------------------------------------------------------
     # Disc-backed data storage
     #
-    # The code cave is only ~8KB and every mechanic competes for it, but
-    # most of what fills it is not code - it is static lookup tables. Those
-    # do not need to be resident: a mechanic can park them on the disc and
-    # DVD-read the bytes into a heap buffer when it needs them, then free
-    # it. That costs one read per level load and no cave at all.
+    # Not everything a mechanic needs has to be resident. Static lookup
+    # tables can be parked on the disc and DVD-read into a heap buffer when
+    # needed, then freed - one read per level load and no cave at all. This
+    # mattered more when the cave was 8KB; with a 256KB section it is an
+    # option rather than a necessity, but it is still the right home for
+    # anything large and read-once.
+    #
+    # The cave section itself is also allocated from here, so that the two
+    # never pick overlapping offsets - see create_cave_section().
     #
     # The region used is the mastering padding past the end of the disc's
     # own filesystem. On a retail Lost Kingdoms II image the FST's 1876
@@ -285,7 +435,11 @@ class ISOPatcher:
     # short rather than wandering off into other data.
     # ------------------------------------------------------------------
     DISC_DATA_START = 0x3E7CB000     # first sector past the last real file
-    DISC_DATA_SIZE = 0x100000        # 1MB reserved; the padding is 392MB
+    # Raised from 1MB: the code cave's own DOL section is now carved from
+    # this same region by create_cave_section() (256KB of it by default),
+    # so the old 1MB left little for the lookup tables this was built for.
+    # The padding is 392MB; only this much is reserved.
+    DISC_DATA_SIZE = 0x200000        # 2MB reserved; the padding is 392MB
     DISC_SECTOR = 0x800
 
     def alloc_disc_data(self, size: int) -> int:
@@ -624,6 +778,7 @@ def patch(clean_iso_path: str, output_iso_path: str, aplk2_patch_path: str):
         patcher = ISOPatcher(output_iso_path)
         logger.info(f"DOL offset: {hex(patcher.dol_offset)}")
 
+        patcher.create_cave_section()
         patcher.register_cave()
 
         _apply_mechanics(patcher, output_data, cardback_gtx)

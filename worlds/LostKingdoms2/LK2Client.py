@@ -34,7 +34,7 @@ CONNECTION_LOST_STATUS = (
 CONNECTION_CONNECTED_STATUS = "Dolphin connected successfully."
 CONNECTION_INITIAL_STATUS = "Dolphin connection has not been initiated."
 
-SLOT_NAME_ADDR = 0x800033fc
+SLOT_NAME_ADDR = 0x802FCB40
 
 CURRENT_MENU_ADDR = 0x8020926a
 """
@@ -89,6 +89,8 @@ STORAGE_ADDRESSES = {
     'level_progress':                {'address': 0x8025ed90, 'size': 90},
     'shop_item_name':                {'address': 0x8025edea, 'size': 21},
     'shop_purchased':                {'address': 0x8025edff, 'size': 5},
+    'persistant_level_flags':        {'address': 0x8025EE04, 'size': 60},
+    'shop_selected':                 {'address': 0x8025EE40, 'size': 1},
 }
 
 PLAYER1_META_ADDRESSES = {
@@ -124,8 +126,6 @@ ONE_TIME_MODIFIERS_IN_GAME = False
 ONE_TIME_MODIFIERS_MAIN_MENU = False
 HAS_GOALED = False
 PLAYER_PREVIOUS_GOLD = 0
-
-shopsanity_location_purchased = ""
 
 randomized_monster_mapping = {}
 
@@ -605,51 +605,6 @@ def level_modifications(ctx):
             write_memory(0x8025e151, read_memory(0x8025e150, 1), 1)
             write_memory(0x8025e150, 0, 1)
 
-    if ctx.slot_data.get("randomize_levels", 0) or ctx.slot_data.get("level_unlocks_as_items", 0):
-        if not is_in_level():
-            modify_default_level_selections()
-
-
-_default_selection_bases = {}
-def modify_default_level_selections():
-    # The child-list table moves into the code cave when
-    # mechanic_world_map_variations is enabled, so read its live address out
-    # of the lis/addi pair the game itself uses to build it.
-    lis, addi = read_memory(0x800A7BD4, 4), read_memory(0x800A7BDC, 4)
-    if lis >> 26 != 15 or addi >> 26 != 14:
-        return
-    table = ((lis & 0xFFFF) << 16) | (addi & 0xFFFF)
-
-    if _default_selection_bases.get("table") != table:
-        _default_selection_bases.clear()
-        _default_selection_bases["table"] = table
-
-    names = {i["levelID"]: n for n, i in lost_kingdoms_2_regions.items()}
-    names[12] = "Royal Tower, Lower"  # the map node carries 12, regions says 18
-
-    for slot in (5, 6, 7, 8, 9):
-        entry = table + slot * 4
-        if slot not in _default_selection_bases:
-            _default_selection_bases[slot] = read_memory(entry, 4)
-        node = base = _default_selection_bases[slot]
-
-        for _ in range(64):
-            n = dolphin_memory_engine.read_bytes(node, 16)
-            if n[0] == 0xFF:
-                node = base
-                break
-            # n[13] is the accounted-against level only on nodes the mechanic
-            # wrote; on a vanilla node it is still the label Y offset, and
-            # n[15] (0 on every vanilla node) is what says which to trust.
-            name = names.get(n[13] if n[15] else n[1])
-            if n[0] == 0 and name and is_level_unlocked(name):
-                break
-            node += 16
-
-        if read_memory(entry, 4) != node:
-            write_memory(entry, node, 4)
-
-
 def is_level_unlocked(level: str) -> bool:
     return read_memory(int(lost_kingdoms_2_regions[level]["RAMAddress"],16), 1) > 0
 
@@ -773,17 +728,14 @@ def check_regular_location(ctx: LK2Context, location: str) -> bool:
                     bit_value = (memory_value >> lost_kingdoms_2_combos[location]["bitOffset"]) & 1
                     return bit_value
                 case "Enemysanity":
-                    if is_in_level() and ctx.slot_data.get("enemysanity", 0) in (3,4):
+                    if is_in_level() and ctx.slot_data.get("enemysanity", 0) == 2:
                         return check_enemy_death(ctx,location)
                     return False
                 case "Enemysanity Light":
-                    if is_in_level() and ctx.slot_data.get("enemysanity", 0) in (1,2):
+                    if is_in_level() and ctx.slot_data.get("enemysanity", 0) == 1:
                         return check_enemy_death_light(ctx,location, current_level)
                 case "Shopsanity":
-                    global shopsanity_location_purchased
-                    if shopsanity_location_purchased == location:
-                        shopsanity_location_purchased = ""
-                        return True
+                    return check_shopsanity(location)
                 case "Breaksanity":
                     if ctx.slot_data.get("breaksanity", 0):
                         if is_in_level():
@@ -821,6 +773,11 @@ def check_bonussanity(ctx: LK2Context, location) -> bool:
                     if card_ids_sorted[location_index][0] == card_ids[x]:
                         return True
     return False
+
+def check_shopsanity(location) -> bool:
+    index = int(location.rsplit("#", 1)[-1]) - 1
+    mask = dolphin_memory_engine.read_bytes(STORAGE_ADDRESSES["shop_purchased"]["address"], STORAGE_ADDRESSES["shop_purchased"]["size"])
+    return bool(mask[index >> 3] >> (index & 7) & 1)
 
 def check_breakable(location):
     if lost_kingdoms_2_breakables[location]["currentState"] == 0:
@@ -1039,41 +996,33 @@ def check_inshop() -> bool:
     except:
         return False
 
-async def track_shop_purchases(ctx: LK2Context):
-    try:
-        index = read_memory(read_memory(SHOP_UI_SELECTION_ADDRESS,4)+0x0A,2)
-        if read_memory(LEVEL_ID_ADDRESS, 1) == 42 and not is_level_beaten("Royal Tower, Upper"):
-            index+=30
-    except Exception as e:
-        index = 0
-        logger.debug("Something broke with shopsanity")
-        logger.error(e)
-
-    if read_memory(SHOP_SUB_UI_FLAG) == 1:
-        location_ids = []
-        for loc in lost_kingdoms_2_shopsanity:
-            if location_name_to_id[loc] not in ctx.locations_info:
-                location_ids.append(location_name_to_id[loc])
-
-        if len(location_ids) > 0:
-            await scout_locations(ctx, location_ids)
-        global PLAYER_PREVIOUS_GOLD
+async def scout_shop_locations(ctx: LK2Context):
+    if read_memory(LEVEL_ID_ADDRESS, 1) in [41,42]:
         try:
-            location_info = ctx.locations_info.get(location_name_to_id[list(lost_kingdoms_2_shopsanity.keys())[index]])
-            if location_info is None:
-                write_string(STORAGE_ADDRESSES["shop_item_name"]["address"],"N/A", 20)
-            else:
-                write_string(STORAGE_ADDRESSES["shop_item_name"]["address"], str(ctx.item_names.lookup_in_slot(location_info.item, location_info.player)), 20)
+            index = read_memory(STORAGE_ADDRESSES['shop_selected']['address'], STORAGE_ADDRESSES['shop_selected']['size'])
         except Exception as e:
+            index = 0
             logger.debug("Something broke with shopsanity")
             logger.error(e)
 
-        current_gold = read_memory(PLAYER1_META_ADDRESSES["player_gold"]["address"],PLAYER1_META_ADDRESSES["player_gold"]["size"])
-        if current_gold < PLAYER_PREVIOUS_GOLD:
-            global shopsanity_location_purchased
-            shopsanity_location_purchased = list(lost_kingdoms_2_shopsanity.keys())[index]
-            logger.debug(list(lost_kingdoms_2_shopsanity.keys())[index])
-        PLAYER_PREVIOUS_GOLD = current_gold
+        if read_memory(SHOP_SUB_UI_FLAG) == 1:
+            location_ids = []
+            for loc in lost_kingdoms_2_shopsanity:
+                if location_name_to_id[loc] not in ctx.locations_info:
+                    location_ids.append(location_name_to_id[loc])
+
+            if len(location_ids) > 0:
+                await scout_locations(ctx, location_ids)
+            try:
+                location_info = ctx.locations_info.get(location_name_to_id[list(lost_kingdoms_2_shopsanity.keys())[index]])
+                if location_info is None:
+                    write_string(STORAGE_ADDRESSES["shop_item_name"]["address"], "N/A", 20)
+                else:
+                    write_string(STORAGE_ADDRESSES["shop_item_name"]["address"],
+                                 str(ctx.item_names.lookup_in_slot(location_info.item, location_info.player)), 20)
+            except Exception as e:
+                logger.debug("Something broke with shopsanity")
+                logger.error(e)
 
 async def scout_locations(ctx: LK2Context, location_ids):
     logger.debug(f"Scouting locations" + str(location_ids))
@@ -1130,17 +1079,12 @@ async def dolphin_sync_task_main_task(ctx: LK2Context):
                         logger.debug("Randomized Monster Mapping complete")
                     if ctx.slot_data.get("open_world", 0):
                         open_world()
-                    if ctx.slot_data.get("shopsanity", 0):
-                        pass
-                        #set_shop_contents_to_AP()
                     ONE_TIME_MODIFIERS_IN_GAME = True
                     ONE_TIME_MODIFIERS_MAIN_MENU = False
                 if ctx.slot is not None :
                     if check_ingame():
                         if "DeathLink" in ctx.tags:
                             await check_death(ctx)
-                        if ctx.slot_data.get("shopsanity", 0) & check_inshop():
-                            await track_shop_purchases(ctx)
                         level_modifications(ctx)
                         global current_bonus_reward_state
                         current_bonus_reward_state = read_memory(BONUS_REWARD_SCREEN_STATE,1)
@@ -1148,6 +1092,7 @@ async def dolphin_sync_task_main_task(ctx: LK2Context):
                         await give_items(ctx)
                         await check_locations(ctx)
                         await check_map(ctx)
+                        await scout_shop_locations(ctx)
                 else:
                     HAS_GOALED = False
                     if not ctx.auth:

@@ -221,6 +221,149 @@ assert LEVEL_PROGRESS_SIZE >= 90, (
     f"level record"
 )
 
+# --- per-level event flags -------------------------------------------------
+#
+# Completion is not the only thing a level record holds. Event flags live at
+# record + 0x04, 15 words / 480 bits, addressed as
+#
+#     word = record + 0x04 + (index >> 5) * 4
+#     bit  = 1 << (index & 31)
+#
+# decoded from the accessors (GetEventFlag 0x8007B318, ClearEventFlag
+# 0x8007B354, SetEventFlag 0x8007B388) and confirmed in game: for Runestone
+# Caverns - Lower Chambers, flag index 16 - bit 0 of record + 0x05 - is what
+# decides whether the first cutscene plays. Set, the cutscene is skipped and
+# the door it opens is already open; clear, it plays again.
+#
+# This is the piece that made replaying a finished level pointless. The
+# completion byte at record + 0x00 is not enough on its own: forced to 0 with
+# the flags left set, the cutscene still refuses to fire and the boss stays
+# unreachable, so the level cannot be finished a second time.
+#
+# The flags are read when the level LOADS rather than polled - changing them
+# from inside the level does nothing - so the reset has to land before entry.
+# That is why it rides on the confirm-prompt stub rather than getting a hook
+# of its own.
+FLAG_BLOCK_OFFSET = 0x04
+FLAG_BLOCK_SIZE = 0x3C
+
+# The slices of that block this mechanic manages. Chest and red-fairy state
+# is deliberately left alone - neither snapshotted nor zeroed. A chest opened
+# during a replay has to stay opened when the player returns to the completed
+# variation, and re-arming one would also have the game hand out its card a
+# second time.
+#
+# Bytes run the opposite way to flag indices, because the words are big
+# endian: within a word the LOWEST indices live at the HIGHEST address. For
+# word 0 that gives
+#
+#   record + 0x04   DD50   indices 24-31   not seen set in any state so far
+#   record + 0x05   DD51   indices 16-23   world events - 16 is the first
+#                                          cutscene, 17-20 the interactions
+#                                          ProcessWorldInteraction writes
+#   record + 0x06   DD52   indices  8-15   chests, red fairy (confirmed to 14)
+#   record + 0x07   DD53   indices  0-7    chests, red fairy
+#
+# so managing 0x04-0x05 covers indices 16-31 and stops one index above the
+# known collectible ceiling. Index 15 is the only unresolved flag and it falls
+# on the excluded side, which is where an unknown belongs.
+#
+# This is a list of ranges rather than one span because the collectibles sit
+# in the MIDDLE of the block: reaching the upper words (record + 0x08 and up,
+# indices 32+) means stepping over 0x06-0x07, which a single start/end cannot
+# do. If a level turns out to gate an event up there, add its range here and
+# nothing else changes - the stub emits one copy of its copy loop per range
+# and the buffer below is laid out to match. The likely final shape, if the
+# collectibles really are confined to word 0, is
+#
+#     ((0x04, 0x06), (0x08, 0x40))
+#
+# but that zeroes 14 words nothing has verified yet, so it stays out until
+# there is evidence for it.
+#
+#     (start, end) - end exclusive, both relative to the level record
+FLAG_MANAGED_RANGES = (
+    (0x04, 0x06),
+)
+
+FLAG_MANAGED_SIZE = sum(end - start for start, end in FLAG_MANAGED_RANGES)
+
+# Each range's slice of the save buffer, assigned in order:
+# (record offset, length, buffer offset).
+FLAG_MANAGED_LAYOUT = tuple(
+    (start, end - start, sum(e - s for s, e in FLAG_MANAGED_RANGES[:index]))
+    for index, (start, end) in enumerate(FLAG_MANAGED_RANGES)
+)
+
+assert all(
+    FLAG_BLOCK_OFFSET <= start < end <= FLAG_BLOCK_OFFSET + FLAG_BLOCK_SIZE
+    for start, end in FLAG_MANAGED_RANGES
+), "a managed flag range falls outside the record's flag block"
+
+assert all(
+    previous[1] <= current[0]
+    for previous, current in zip(FLAG_MANAGED_RANGES, FLAG_MANAGED_RANGES[1:])
+), "FLAG_MANAGED_RANGES must be sorted and must not overlap"
+
+if 'persistant_level_flags' not in STORAGE_ADDRESSES:
+    raise KeyError(
+        "STORAGE_ADDRESSES has no 'persistant_level_flags' entry. This "
+        "mechanic needs somewhere to hold a level's event flags while its "
+        "pre-completion variation is being replayed. Add to LK2Client.py:\n"
+        "    'persistant_level_flags': {'address': 0x8025ee04, 'size': 60},"
+    )
+
+LEVEL_FLAG_BUFFER = STORAGE_ADDRESSES['persistant_level_flags']['address']
+LEVEL_FLAG_BUFFER_SIZE = STORAGE_ADDRESSES['persistant_level_flags']['size']
+
+# Buffer layout:
+#
+#   +0x00  u8   1 while that level's record is sitting zeroed for a replay
+#   +0x01  u8   which level the saved flags belong to
+#   +0x10  ..   FLAG_MANAGED_SIZE bytes - the highest state that level has
+#               ever reached, which is what a post-completion entry is given
+#
+# One slot is enough because only one level can be mid-replay at a time, and
+# a level that still is gets its flags handed back before the slot is reused.
+#
+# The data starts at +0x10 rather than +0x02 to clear a byte the game writes
+# itself. The map's reset loop runs
+#     (&DAT_8025dbce)[i * 0x40] &= 0xdf     for i < 0x5a
+# and i = 73 lands on 0x8025ee0e, which is +0x0a of this buffer. A flag byte
+# parked there would quietly lose bit 5 on every map reset. The asserts below
+# check that for wherever the buffer actually sits rather than trusting the
+# arithmetic above to stay true if it moves.
+FLAG_BUFFER_STATE = 0x00
+FLAG_BUFFER_LEVEL = 0x01
+FLAG_BUFFER_DATA = 0x10
+
+_MAP_RESET_BASE = 0x8025DBCE
+_MAP_RESET_COUNT = 0x5A
+_MAP_RESET_BYTES = frozenset(
+    _MAP_RESET_BASE + i * LEVEL_RECORD_STRIDE for i in range(_MAP_RESET_COUNT)
+)
+
+assert FLAG_BUFFER_DATA + FLAG_MANAGED_SIZE <= LEVEL_FLAG_BUFFER_SIZE, (
+    f"persistant_level_flags is {LEVEL_FLAG_BUFFER_SIZE} bytes; "
+    f"{FLAG_BUFFER_DATA + FLAG_MANAGED_SIZE} are needed for a "
+    f"{FLAG_MANAGED_SIZE}-byte managed range at +{hex(FLAG_BUFFER_DATA)}"
+)
+
+assert not (
+    {LEVEL_FLAG_BUFFER + FLAG_BUFFER_STATE, LEVEL_FLAG_BUFFER + FLAG_BUFFER_LEVEL}
+    | {LEVEL_FLAG_BUFFER + FLAG_BUFFER_DATA + i for i in range(FLAG_MANAGED_SIZE)}
+) & _MAP_RESET_BYTES, (
+    "persistant_level_flags overlaps a byte the map's reset loop masks with "
+    "0xdf; move the buffer or shift FLAG_BUFFER_DATA so the used bytes miss "
+    "the 0x40 stride starting at 0x8025dbce"
+)
+
+assert (LEVEL_FLAG_BUFFER >= LEVEL_PROGRESS + LEVEL_PROGRESS_SIZE
+        or LEVEL_FLAG_BUFFER + LEVEL_FLAG_BUFFER_SIZE <= LEVEL_PROGRESS), (
+    f"persistant_level_flags at {hex(LEVEL_FLAG_BUFFER)} overlaps "
+    f"level_progress at {hex(LEVEL_PROGRESS)}"
+)
+
 DIAGNOSTIC_MARKER = 0x8025DC0C
 
 # The title drawn at the top of an OPEN submenu - "Alanjeh", "Runestone
@@ -598,15 +741,24 @@ def _repoint_table_references(patcher, new_address):
     instructions by `addi rD, rD, lo`. Both halves are rewritten in place, so
     no code moves. The pairs are located by scanning rather than hardcoded, so
     a miscount cannot silently leave one behind pointing at the old table.
+
+    addi sign-extends its 16-bit immediate, so when the low half has bit 15
+    set the pair computes hi<<16 MINUS the complement - the high half has to
+    carry to compensate. The old cave (0x800033FC) never hit this and the code
+    refused outright rather than get it silently wrong; the cave now lives at
+    0x802FCB40, where most allocations DO have the high bit set in their low
+    half, so the carry is computed properly instead.
     """
-    if new_address & 0xFFFF >= 0x8000:
-        # addi sign-extends its immediate; the cave sits low enough that this
-        # never happens, but a silent off-by-0x10000 would be miserable.
+    low = new_address & 0xFFFF
+    high = ((new_address >> 16) + (1 if low & 0x8000 else 0)) & 0xFFFF
+
+    # Reconstruct exactly as the CPU will, so a bad split cannot get out.
+    simm = low - 0x10000 if low & 0x8000 else low
+    if (high << 16) + simm != new_address:
         raise ValueError(
-            f"New table at {hex(new_address)} has a low half >= 0x8000, which "
-            f"addi would sign-extend. Adjust the allocation."
+            f"lis/addi split for {hex(new_address)} reconstructs as "
+            f"{hex((high << 16) + simm)}. Refusing to repoint the table."
         )
-    high, low = (new_address >> 16) & 0xFFFF, new_address & 0xFFFF
 
     patched = 0
     for lis_address, addi_address in _find_table_references(patcher):
@@ -671,6 +823,7 @@ def _cmplw(rA, rB):         return (31 << 26) | (rA << 16) | (rB << 11) | (32 <<
 def _cmpwi(rA, value):      return (11 << 26) | (rA << 16) | (value & 0xFFFF)
 def _blr():                 return 0x4E800020
 def _lbzx(rD, rA, rB):      return (31 << 26) | (rD << 21) | (rA << 16) | (rB << 11) | (87 << 1)
+def _stbx(rS, rA, rB):      return (31 << 26) | (rS << 21) | (rA << 16) | (rB << 11) | (215 << 1)
 def _stb(rS, offset, rA):   return (38 << 26) | (rS << 21) | (rA << 16) | (offset & 0xFFFF)
 def _add(rD, rA, rB):       return (31 << 26) | (rD << 21) | (rA << 16) | (rB << 11) | (266 << 1)
 
@@ -916,8 +1069,52 @@ def _emit_title_stub(patcher, table, entry_count, call_site, register, offset):
     return address
 
 
+# Loop bodies for _flag_loops. Each moves one byte between the record and the
+# buffer; r11 is the live flags, r12 the saved copy, r10 the index, r0 and r6
+# scratch.
+_RECORD_TO_BUFFER = (_lbzx(0, 11, 10), _stbx(0, 12, 10))
+_BUFFER_TO_RECORD = (_lbzx(0, 12, 10), _stbx(0, 11, 10))
+_OR_INTO_BUFFER = (_lbzx(0, 11, 10), _lbzx(6, 12, 10), _or(0, 0, 6),
+                   _stbx(0, 12, 10))
+_ZERO_RECORD = (_li(0, 0), _stbx(0, 11, 10))
+
+
+def _flag_loops(tag, body):
+    """One byte-copy loop per managed flag range.
+
+    r7 must hold the level record and r9 the save buffer. Each loop points
+    r11 at the live flags and r12 at their saved copy, zeroes the index in
+    r10 and runs `body` once per byte.
+    """
+    out = []
+    for index, (start, length, saved) in enumerate(FLAG_MANAGED_LAYOUT):
+        loop = f"{tag}_{index}"
+        out += [
+            _addi(11, 7, start),
+            _addi(12, 9, FLAG_BUFFER_DATA + saved),
+            _li(10, 0),
+            ("label", loop),
+        ] + list(body) + [
+            _addi(10, 10, 1),
+            _cmpwi(10, length),
+            ("blt", loop),
+        ]
+    return out
+
+
 def _emit_completion_flag_stub(patcher):
-    """Set the level's completion flag to match the entry the player chose.
+    """Put the level into the state the chosen entry expects.
+
+    Two things, both of which have to happen before the level loads:
+
+      * the completion byte at record + 0x00 is set to this entry's value
+      * the level's managed event flags are snapshotted and cleared for a
+        pre-completion entry, or handed back for any later one
+
+    The second half is what makes replaying a finished level actually
+    replayable. Without it the cutscenes and doors a level gates behind its
+    event flags stay in their completed state no matter what the completion
+    byte says, so the boss never becomes reachable again.
 
     Replaces the InitDialogueBoxMessage call that opens the confirm prompt.
     r3 and r4 are that function's arguments and are left untouched; only
@@ -985,10 +1182,112 @@ def _emit_completion_flag_stub(patcher):
         # record base and r6 the value, so this costs six instructions.
         _lbz(7, 14, 5),
         _cmpwi(7, 0),
-        ("beq", "prompt"),             # no secondary level
+        ("beq", "flags"),              # no secondary level
         _rlwinm(7, 7, 6, 0, 25),       # * 0x40
         _add(7, 8, 7),
         _stb(6, 0, 7),
+
+    ]
+
+    # --- event flags --------------------------------------------------
+    # The buffer remembers the COMPLETED flag state of one level, plus a byte
+    # saying whether that level's record is sitting zeroed for a replay.
+    #
+    # The ordering matters, and an earlier version got it wrong in a way only
+    # a real playthrough exposes. It restored the held snapshot and then
+    # immediately re-snapshotted, which is fine when the level was completed
+    # before the mechanic ever saw it - but a player completes a level BY
+    # entering it, through entry 1, which leaves a snapshot of the UNBEATEN
+    # state held across that playthrough. The next confirm wrote that stale
+    # snapshot over the freshly completed record and then saved it back, so
+    # the completed state was destroyed the moment it was earned and entry 2
+    # replayed the cutscenes.
+    #
+    # So the record is not treated as a thing to be preserved across a
+    # replay; the buffer is treated as a high-water mark of what the level
+    # has ever reached:
+    #
+    #   1. a DIFFERENT level mid-replay gets its remembered state handed back
+    #      first, so it is not left zeroed once the buffer is reused
+    #   2. if THIS level is the one mid-replay, whatever its record reached
+    #      is folded in - event flags only ever get set, so completing the
+    #      level during a replay is remembered and quitting one early cannot
+    #      erase what was remembered before
+    #   3. otherwise the record was not left zeroed by us, so it is the truth
+    #      and is taken wholesale
+    #   4. then entry 1 zeroes the record and entry 2+ is handed the
+    #      remembered state
+    #
+    # Nothing is undone if the player backs out of the confirm prompt, which
+    # matches what the completion byte above already does. It is harmless:
+    # the next confirm folds the record back in before deciding anything.
+    #
+    #   r5   the node          r9   the save buffer
+    #   r6   the level id      r10  loop index / scratch
+    #   r7   a level record    r11  live flags, r12 saved flags
+    #   r8   LEVEL_RECORD_BASE r0   the byte in transit
+    code += [
+        ("label", "flags"),
+        _lis(9, (LEVEL_FLAG_BUFFER >> 16) & 0xFFFF),
+        _ori(9, 9, LEVEL_FLAG_BUFFER & 0xFFFF),
+        # Reloaded rather than inherited from the completion write above, so
+        # this half still stands if that half is ever rearranged.
+        _lis(8, (LEVEL_RECORD_BASE >> 16) & 0xFFFF),
+        _ori(8, 8, LEVEL_RECORD_BASE & 0xFFFF),
+
+        # node[13] rather than node[1]. They are the same level for every
+        # entry that can reach this point - only a load override makes them
+        # differ, and the override target is always a later entry, which
+        # carries its own progress value.
+        _lbz(6, 13, 5),
+
+        _lbz(10, FLAG_BUFFER_STATE, 9),
+        _cmpwi(10, 0),
+        ("beq", "flags_adopt"),        # nothing is mid-replay
+        _lbz(10, FLAG_BUFFER_LEVEL, 9),
+        _cmplw(10, 6),
+        ("beq", "flags_accumulate"),   # this level is the one mid-replay
+
+        # step 1 - some other level is still zeroed. Give it its flags back.
+        _rlwinm(10, 10, 6, 0, 25),     # * 0x40
+        _add(7, 8, 10),
+    ] + _flag_loops("flags_flush", _BUFFER_TO_RECORD) + [
+        _li(10, 0),
+        _stb(10, FLAG_BUFFER_STATE, 9),
+        ("b", "flags_adopt"),
+
+        # step 2 - fold in whatever this level's replay reached.
+        ("label", "flags_accumulate"),
+        _rlwinm(10, 6, 6, 0, 25),      # * 0x40
+        _add(7, 8, 10),
+    ] + _flag_loops("flags_or", _OR_INTO_BUFFER) + [
+        ("b", "flags_apply"),
+
+        # step 3 - the record is the truth, take it wholesale. r6 is reloaded
+        # because the accumulate body above uses it as scratch; that path
+        # never reaches here, but this way the invariant needs no proof.
+        ("label", "flags_adopt"),
+        _lbz(6, 13, 5),
+        _stb(6, FLAG_BUFFER_LEVEL, 9),
+        _rlwinm(10, 6, 6, 0, 25),      # * 0x40
+        _add(7, 8, 10),
+    ] + _flag_loops("flags_adopt_copy", _RECORD_TO_BUFFER) + [
+
+        # step 4 - node[12] is 0 only for a pre-completion entry; every later
+        # entry writes a progress value of its own.
+        ("label", "flags_apply"),
+        _lbz(10, 12, 5),
+        _cmpwi(10, 0),
+        ("bne", "flags_write"),
+    ] + _flag_loops("flags_zero", _ZERO_RECORD) + [
+        _li(10, 1),
+        _stb(10, FLAG_BUFFER_STATE, 9),      # this level is now mid-replay
+        ("b", "prompt"),
+
+        ("label", "flags_write"),
+    ] + _flag_loops("flags_restore", _BUFFER_TO_RECORD) + [
+        _li(10, 0),
+        _stb(10, FLAG_BUFFER_STATE, 9),
 
         ("label", "prompt"),
         ("bl", INIT_DIALOGUE_BOX_MESSAGE),   # the call we replaced

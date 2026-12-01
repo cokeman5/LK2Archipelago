@@ -1344,6 +1344,33 @@ def get_randomized_monster_name_mapping(seed):
 
 
 def apply(patcher, output_data):
+    # --- Lower bound for the DMA destination guards further down, as a
+    # 64 KB page number.
+    #
+    # Those guards exist to stop DVDReadAsync splatting a file over code or
+    # data when it is handed a garbage destination. They used to hardcode
+    # 0x8030, which was correct while the code cave lived at 0x800033FC -
+    # far below the heap, and so rejected along with everything else.
+    #
+    # The cave now sits at the bottom of what used to be the heap
+    # (0x802FCB40 for 256 KB, with ArenaLo moved above it), which puts most
+    # of it INSIDE the old accepted band: a bad pointer anywhere in
+    # 0x80300000-0x8033CB3F would have passed the guard and let a DVD read
+    # DMA straight over our own stubs - invisible to CPU write breakpoints,
+    # exactly the failure these guards were written to prevent.
+    #
+    # Rounding the cave's end UP to the next 64 KB page keeps the guard at
+    # the same one-compare cost and errs on the side of rejecting a few KB
+    # of genuinely free heap that nothing allocates from this early anyway
+    # (the first real allocation lands far above it).
+    #
+    # The max() keeps the original 0x8030 floor. Deriving the bound from the
+    # cave ALONE would quietly gut the guard if the cave ever moved back
+    # somewhere low - a cave at 0x800033FC would yield 0x8001 and accept
+    # almost all of RAM, including the DOL's own text. Both conditions have
+    # to hold: above the DOL, and above the cave.
+    heap_floor_page = max(0x8030, ((patcher.cave_ram_end + 0xFFFF) >> 16) & 0xFFFF)
+
     # --- random donor assignment (now via the single shared function
     # above, so this and any external caller can never drift apart) ---
     donor_mapping = get_donor_mapping(output_data.get("Seed", -1) + 5)
@@ -2132,10 +2159,11 @@ def apply(patcher, output_data):
     # same DMA destination guard the model and texture reads use - a DVD
     # read writes wherever it is pointed, with no bounds check and no CPU
     # involvement, so a bad allocation result must not become an arbitrary
-    # write. Everything legitimate is at or above 0x80300000 (all DOL
-    # sections and bss end by 0x802ECB38) and below the 0x81800000 top of RAM.
+    # write. Everything legitimate is at or above heap_floor_page (just
+    # past the code cave; all DOL sections and bss end by 0x802ECB38) and
+    # below the 0x81800000 top of RAM.
     instructions2.append(_rlwinm(5, 4, 16, 16, 31))
-    instructions2.append(_cmplwi(5, 0x8030))
+    instructions2.append(_cmplwi(5, heap_floor_page))
     idx = len(instructions2)
     instructions2.append(None)
     fills2.append((idx, "blt", "disc_blob_read_failed"))
@@ -2673,13 +2701,14 @@ def apply(patcher, output_data):
     # A user-reported crash had executable code at 0x80079AF8 reading as
     # 0x00000000 - consistent with a DVD read landing in the DOL's text
     # section, whose zero-padded stretches would look exactly like that.
-    # All DOL sections and bss end by 0x802ECB38 and the heap arena starts
-    # around 0x80428B40, so requiring 0x80300000 <= dest < 0x81800000 keeps
-    # every legitimate destination and rejects anything pointing at code,
-    # data, bss or outside RAM. On failure take the existing non-fatal
+    # All DOL sections and bss end by 0x802ECB38, the code cave sits just
+    # above that, and the first real heap allocation lands far higher, so
+    # requiring heap_floor_page <= dest>>16 < 0x8180 keeps every legitimate
+    # destination and rejects anything pointing at code, data, bss, the
+    # cave itself, or outside RAM. On failure take the existing non-fatal
     # "read failed" path rather than issuing the read. ---
     instructions2.append(_rlwinm(5, 4, 16, 16, 31))   # r5 = dest >> 16
-    instructions2.append(_cmplwi(5, 0x8030))
+    instructions2.append(_cmplwi(5, heap_floor_page))
     idx_guard_lo = len(instructions2)
     instructions2.append(None)
     instructions2.append(_cmplwi(5, 0x8180))
@@ -2830,7 +2859,7 @@ def apply(patcher, output_data):
 
     # DMA destination guard - a DVD read writes wherever it is pointed.
     instructions2.append(_rlwinm(5, 4, 16, 16, 31))
-    instructions2.append(_cmplwi(5, 0x8030))
+    instructions2.append(_cmplwi(5, heap_floor_page))
     idx = len(instructions2)
     instructions2.append(None)
     fills2.append((idx, "blt", "tex_all_done"))

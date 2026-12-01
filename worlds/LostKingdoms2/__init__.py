@@ -245,107 +245,189 @@ class LostKingdoms2World(World):
             region = self.multiworld.get_region(region_name, self.player)
             match region_name:
                 case "Nobleman's Residence":
-                    previous_region = self.multiworld.get_region("Menu", self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
+                    else:
+                        previous_region  = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, "Nobleman's Residence")
+
                 case "Bhashea High Road":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region  = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Isamat Urbur":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Kendarie Fortress":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Kadishu":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Bhashea Castle":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Kadishu Shop":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Fairy House":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Gromtull Desert":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Runestone Caverns - Upper Chambers":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Runestone Caverns - Lower Chambers":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Ruldo Forest":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Sacred Battle Arena 1":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Sacred Battle Arena 2":
-                    previous_region = self.multiworld.get_region("Sacred Battle Arena 1", self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Fossil Boneyard":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Sarvan":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Holzogh Town":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Plains of Rowahl":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Alanjeh Castle":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Krasheen Mountains":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Obenoix Gorge":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Grenfoel Cathedral":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Temple of Sharacia":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Grenfoel Cathedral Shop":
                     exit_key = inverted_ordering[region_name]
-                    previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Royal Tower, Lower":
-                    previous_region = self.multiworld.get_region("Alanjeh Castle", self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Royal Tower, Middle":
-                    previous_region = self.multiworld.get_region("Royal Tower, Lower", self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Royal Tower, Upper":
-                    previous_region = self.multiworld.get_region("Royal Tower, Middle", self.player)
+                    if not self.options.level_unlocks_as_items.value:
+                        previous_region = self.multiworld.get_region(source_of(exit_key), self.player)
+                    else:
+                        previous_region = self.multiworld.get_region("Menu", self.player)
                     previous_region.connect(region, f"{region.name}")
                 case "Proving Grounds F1":
                     previous_region = self.multiworld.get_region("Royal Tower, Upper", self.player)
@@ -773,12 +855,12 @@ class LostKingdoms2World(World):
                         add_rule(location, lambda state: state.has("Progressive Attribute Proficiency: Mech",self.player,5))
                         add_rule(location, lambda state: state.has("Progressive Attribute Proficiency: Neutral",self.player,5))
                 case "Enemysanity - Stranger":
-                    add_rule(location, lambda state: state.can_reach_region("Nobleman's Residence", self.player) and lost_kingdoms_2_logic["mysterious_key"], "or")
+                    add_rule(location, lambda state: state.can_reach_region("Nobleman's Residence", self.player) and lost_kingdoms_2_logic["mysterious_key"](state, self.player), "or")
                     add_rule(location, lambda state: state.can_reach_region("Isamat Urbur", self.player), "or")
-                    add_rule(location, lambda state: state.can_reach_region("Gromtull Desert", self.player) and lost_kingdoms_2_logic["black_liquid_logic"], "or")
+                    add_rule(location, lambda state: state.can_reach_region("Gromtull Desert", self.player) and lost_kingdoms_2_logic["black_liquid_logic"](state, self.player), "or")
                     add_rule(location, lambda state: state.can_reach_region("Ruldo Forest", self.player), "or")
-                    add_rule(location, lambda state: state.can_reach_region("Fossil Boneyard", self.player) and lost_kingdoms_2_logic["jump_and_boosters"], "or")
-                    add_rule(location, lambda state: state.can_reach_region("Plains of Rowahl", self.player) and lost_kingdoms_2_logic["castle_gate"], "or")
+                    add_rule(location, lambda state: state.can_reach_region("Fossil Boneyard", self.player) and lost_kingdoms_2_logic["jump_and_boosters"](state, self.player), "or")
+                    add_rule(location, lambda state: state.can_reach_region("Plains of Rowahl", self.player) and lost_kingdoms_2_logic["castle_gate"](state, self.player), "or")
                     add_rule(location, lambda state: state.can_reach_region("Sacred Battle Arena 1", self.player), "or")
                 case "Combo - Triple Hagan":
                     add_rule(location, lambda state: state.has("Rock Hagan", self.player))

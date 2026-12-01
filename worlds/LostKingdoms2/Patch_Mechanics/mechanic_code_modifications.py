@@ -456,6 +456,94 @@ SCRIPT_CHECK_LEVEL_FIELD = 8
 SCRIPT_CHECK_BIT_FIELD = 16
 
 
+# --- Group 8: combo-icon callbacks read a null pointer before checking it ---
+#
+# Two hand-slot animation callbacks load the icon entity's slot id and only
+# test the pointer for null two instructions later:
+#
+#   AdvanceComboAnimationTimer           AdvanceComboAnimationTimerAlt
+#     0x80013E40  lha    r0,46(r6)         0x800140A4  lha    r3,46(r6)
+#     0x80013E44  addi   r3,r4,14664       0x800140A8  addi   r4,r4,14664
+#     0x80013E48  cmplwi r6,0              0x800140AC  cmplwi r6,0
+#     ...                                  ...
+#     0x80013E64  bne    (continue)        0x800140C4  bne    (continue)
+#     0x80013E68  li     r3,0              0x800140C8  li     r3,0
+#     0x80013E6C  blr                      0x800140CC  blr
+#
+# r6 is handSlotEntry->iconEntity (+0x10), and +0x2E inside it is the slot id
+# LoadHandSlotCardIcon writes. The null path is clearly intended - that is
+# what the cmplwi/bne/li r3,0 tail is for - but CodeWarrior hoisted the load
+# above its own guard, so when the pointer really is null the load faults on
+# 0x0000002E before the check can bail.
+#
+# Both are entries in the callback table at 0x801581D0:
+#     0x801581D0: 80014098    0x801582D0: 80013E34
+# so they fire on an animation timer, asynchronously from whatever is
+# mutating the hand slots. Vanilla apparently never drives both hard enough
+# to land in the window; a Stranger summoning while the player summons is two
+# agents churning the same arrays, and a user hit it:
+#     "Invalid read from 0x000000002e, PC = 0x800140a4"
+#
+# A conditional branch cannot reach the cave (+/-32KB against ~2.9MB), so each
+# site becomes an unconditional branch to a four-instruction stub that does
+# the load only when the pointer is non-null.
+#
+# Skipping the load is safe. Everything between the load and the bne is pure
+# arithmetic on registers - no further dereference - and with r6 null the bne
+# falls into the function's own "li r3,0; blr" bail, so the garbage left in
+# r0/r3/r4 is never read. Verified against both sites' disassembly.
+#
+#     (patch site, destination register of the lha it replaces)
+COMBO_ICON_NULL_SITES = (
+    (0x80013E40, 0),
+    (0x800140A4, 3),
+)
+COMBO_ICON_SLOT_FIELD = 46      # +0x2E, the icon entity's slot id
+COMBO_ICON_POINTER_REG = 6      # r6, loaded from handSlotEntry + 0x10
+
+
+def _lha(rD, offset, rA):
+    assert rA != 0, "rA=0 encodes literal zero, not r0"
+    return (42 << 26) | (rD << 21) | (rA << 16) | (offset & 0xFFFF)
+
+
+def _cmplwi(rA, value):
+    return (10 << 26) | (rA << 16) | (value & 0xFFFF)
+
+
+def _beq(from_addr, to_addr):
+    return 0x41820000 | ((to_addr - from_addr) & 0xFFFC)
+
+
+def _guard_combo_icon_loads(patcher):
+    """Make the two hoisted lha loads conditional on their own null check."""
+    for site, reg in COMBO_ICON_NULL_SITES:
+        expected = _lha(reg, COMBO_ICON_SLOT_FIELD, COMBO_ICON_POINTER_REG)
+        patcher.file.seek(patcher.ram_to_iso(site))
+        found = struct.unpack(">I", patcher.file.read(4))[0]
+        if found != expected:
+            raise ValueError(
+                f"Expected {expected:#010x} (lha r{reg},"
+                f"{COMBO_ICON_SLOT_FIELD}(r{COMBO_ICON_POINTER_REG})) at "
+                f"{hex(site)}, found {found:#010x} instead. Aborting rather "
+                f"than redirect an instruction this does not recognise."
+            )
+
+        stub = patcher.alloc_cave(4 * 4)
+        patcher.write_code(stub, [
+            _cmplwi(COMBO_ICON_POINTER_REG, 0),
+            _beq(stub + 4, stub + 12),        # null - skip the load entirely
+            found,                            # the original lha, verbatim
+            patcher.make_b(stub + 12, site + 4),
+        ])
+        patcher.patch_word(site, patcher.make_b(site, stub))
+
+        logger.info(
+            f"[mechanic_code_modifications] combo-icon null guard at "
+            f"{hex(site)} -> stub {hex(stub)}"
+        )
+
+
 def _retarget_bhashea_gate(patcher):
     """Point Bhashea High Road's part-2 checks at its own completion flag."""
     for file_offset in BHASHEA_GATE_CHECK_OFFSETS:
@@ -503,6 +591,258 @@ def _apply_custom_prices(patcher):
             )
         database.write(card_id, "price", values["price"])
 
+# --- Group 10: a submenu opens on its first child, unlocked or not ---------
+#
+# Opening a world map submenu commits its FIRST child as the selection, with
+# no visibility test anywhere on the path:
+#
+#   0x800a7bd4  lis   r3, 0x8016
+#   0x800a7bd8  lwz   r4, 0x14(r7)     ; selectedWorldMapNode
+#   0x800a7bdc  addi  r3, r3, 0x7650   ; CHILD_LIST_TABLE
+#   0x800a7be4  lbz   r0, 1(r4)        ; the branch's slot
+#   0x800a7be8  slwi  r0, r0, 2
+#   0x800a7bec  lwzx  r5, r3, r0       ; r5 = child[0]
+#   0x800a7bf0  stw   r5, 0x1c(r7)     ; <- the selection, untested
+#
+# r7 is the world map's UI struct at 0x80286e20, so +0x14 is the selected map
+# node and +0x1c the selected submenu entry.
+#
+# Vanilla never needed a test here: its levels unlock in list order, so
+# child[0] is always available before any sibling is. Unlock them out of
+# order - which several mechanics here can cause - and the submenu opens on an
+# entry that is not drawn and cannot be moved back to once left, yet is still
+# entered by pressing A. Runestone Caverns with only the Lower Chambers
+# unlocked opens on "Upper Chambers 1" and walks straight into it.
+#
+# The cursor-MOVE loops at 0x800a7c84 and 0x800a7d0c already refuse to land on
+# a hidden entry. Only the initial pick was unguarded.
+#
+# This lives here rather than in mechanic_world_map_variations because more
+# than one mechanic can disturb unlock order, so the guard has to be present
+# whether or not that one is. With nothing disturbing it the behaviour is
+# vanilla: child[0] is available, the walk stops on it immediately, and the
+# player sees no difference.
+#
+# It replaces only the store, leaving the child list itself alone - a skipped
+# entry stays in place and merely cannot be selected, rather than vanishing
+# from the submenu.
+SUBMENU_SELECT_SITE = 0x800A7BF0
+SUBMENU_SELECT_VANILLA = 0x90A7001C    # stw r5, 0x1c(r7)
+SUBMENU_SELECTION_FIELD = 0x1C         # relative to the UI struct in r7
+SUBMENU_WALK_LIMIT = 64                # a malformed list must not hang
+
+LEVEL_RECORD_BASE = 0x8025DBCC
+LEVEL_RECORD_STRIDE = 0x40
+NODE_SIZE = 16
+LIST_TERMINATOR = 0xFF
+NODE_TYPE_LEAF = 0
+
+# mechanic_world_map_variations marks its own entries with a variation number
+# at node[15], the level they are accounted against at node[13] and the
+# progress value they require at node[12], and tracks how far each level has
+# got in STORAGE_ADDRESSES['level_progress']. With that mechanic off, no node
+# carries a variation number and the extra test is unreachable - but it is
+# only emitted when the storage exists, so this module never depends on
+# another mechanic's save layout being present.
+LEVEL_PROGRESS = (
+    STORAGE_ADDRESSES['level_progress']['address']
+    if 'level_progress' in STORAGE_ADDRESSES else None
+)
+
+
+def _lis(rD, value):        return (15 << 26) | (rD << 21) | (value & 0xFFFF)
+def _ori(rA, rS, value):    return (24 << 26) | (rS << 21) | (rA << 16) | (value & 0xFFFF)
+def _li(rD, value):         return (14 << 26) | (rD << 21) | (value & 0xFFFF)
+def _stwu(rS, offset, rA):  return (37 << 26) | (rS << 21) | (rA << 16) | (offset & 0xFFFF)
+def _mr(rA, rS):            return (31 << 26) | (rS << 21) | (rA << 16) | (rS << 11) | (444 << 1)
+def _add(rD, rA, rB):       return (31 << 26) | (rD << 21) | (rA << 16) | (rB << 11) | (266 << 1)
+def _cmpwi(rA, value):      return (11 << 26) | (rA << 16) | (value & 0xFFFF)
+def _cmplw(rA, rB):         return (31 << 26) | (rA << 16) | (rB << 11) | (32 << 1)
+def _blr():                 return 0x4E800020
+
+
+def _rlwinm(rA, rS, sh, mb, me):
+    return (21 << 26) | (rS << 21) | (rA << 16) | (sh << 11) | (mb << 6) | (me << 1)
+
+
+def _addi(rD, rA, value):
+    assert rA != 0, "rA=0 encodes literal zero, not r0; use _li"
+    return (14 << 26) | (rD << 21) | (rA << 16) | (value & 0xFFFF)
+
+
+def _lbz(rD, offset, rA):
+    assert rA != 0, "rA=0 encodes literal zero, not r0"
+    return (34 << 26) | (rD << 21) | (rA << 16) | (offset & 0xFFFF)
+
+
+def _lwz(rD, offset, rA):
+    assert rA != 0, "rA=0 encodes literal zero, not r0"
+    return (32 << 26) | (rD << 21) | (rA << 16) | (offset & 0xFFFF)
+
+
+def _stw(rS, offset, rA):
+    assert rA != 0, "rA=0 encodes literal zero, not r0"
+    return (36 << 26) | (rS << 21) | (rA << 16) | (offset & 0xFFFF)
+
+
+def _b(from_addr, to_addr):   return 0x48000000 | ((to_addr - from_addr) & 0x03FFFFFC)
+def _bne(from_addr, to_addr): return 0x40820000 | ((to_addr - from_addr) & 0xFFFC)
+def _blt(from_addr, to_addr): return 0x41800000 | ((to_addr - from_addr) & 0xFFFC)
+
+
+def _emit_stub(patcher, instructions):
+    """Assemble a stub in the code cave, resolving branches given as labels.
+
+    An entry is one of
+
+        int                  a literal instruction
+        ("label", "name")    declares a label here; emits nothing
+        ("beq", "name")      a branch to a label declared in this stub
+        ("b", address)       a branch to a fixed address
+
+    Labels are declared inline so that no instruction index is ever counted
+    by hand, which is where branch targets usually go wrong - they land on
+    the second half of an address load rather than the instruction meant.
+    """
+    labels = {}
+    stream = []
+    for item in instructions:
+        if isinstance(item, tuple) and item[0] == "label":
+            labels[item[1]] = len(stream)
+        else:
+            stream.append(item)
+
+    address = patcher.alloc_cave(len(stream) * 4)
+    words = []
+    for index, item in enumerate(stream):
+        here = address + index * 4
+        if isinstance(item, tuple):
+            kind, target = item
+            resolved = (address + labels[target] * 4
+                        if isinstance(target, str) else target)
+            words.append({"b": _b, "beq": _beq, "bne": _bne,
+                          "blt": _blt}[kind](here, resolved))
+        else:
+            words.append(item)
+    patcher.write_code(address, words)
+    return address
+
+
+def _select_first_available_submenu_entry(patcher):
+    """Open a submenu on its first available entry rather than its first.
+
+    Replaces the store that commits the initial selection. On entry r5 holds
+    child[0] and r7 the UI struct; r0, r3 and r4 are dead, because the three
+    instructions after the store overwrite all of them. r5 has to be left
+    pointing at whatever is chosen - the cursor centring that follows reads
+    its x/y/w/h straight out of it. Everything else the stub borrows is
+    saved, since this is not a call boundary.
+
+    The test is the one the map itself uses to decide whether to DRAW a leaf:
+    bit 7 of the level record's +2 byte, plus, for entries that carry a
+    variation number, the progress that entry requires. So a submenu can only
+    ever open on an entry that is actually on screen.
+
+    If nothing in the list qualifies, r5 is left at child[0] - what vanilla
+    would have done. That should be unreachable, because a branch with no
+    visible child is itself hidden, but the walk must not run off the end of
+    the list into whatever follows it.
+    """
+    patcher.file.seek(patcher.ram_to_iso(SUBMENU_SELECT_SITE))
+    found = struct.unpack(">I", patcher.file.read(4))[0]
+    if found != SUBMENU_SELECT_VANILLA:
+        raise ValueError(
+            f"Expected {SUBMENU_SELECT_VANILLA:#010x} (stw r5,"
+            f"{SUBMENU_SELECTION_FIELD}(r7)) at {hex(SUBMENU_SELECT_SITE)}, "
+            f"found {found:#010x} instead. Aborting rather than redirect an "
+            f"instruction this does not recognise."
+        )
+
+    if LEVEL_PROGRESS is None:
+        # No variation entries can exist, so being drawn is the whole test.
+        progress_test = []
+    else:
+        progress_test = [
+            _cmpwi(6, 0),
+            ("beq", "found"),           # a vanilla node asks nothing more
+            _lis(3, (LEVEL_PROGRESS >> 16) & 0xFFFF),
+            _ori(3, 3, LEVEL_PROGRESS & 0xFFFF),
+            _add(3, 3, 8),              # &LEVEL_PROGRESS[level]
+            _lbz(0, 0, 3),              # progress reached
+            _lbz(3, 12, 4),             # the value this entry requires
+            _cmplw(0, 3),
+            ("blt", "next"),            # not reached yet
+        ]
+
+    code = [
+        _stwu(1, -32, 1),
+        _stw(4, 8, 1),
+        _stw(6, 12, 1),
+        _stw(8, 16, 1),
+        _stw(9, 20, 1),
+
+        _mr(4, 5),                      # r4 walks the list; r5 keeps child[0]
+        _li(9, SUBMENU_WALK_LIMIT),
+
+        ("label", "loop"),
+        _lbz(0, 0, 4),                  # node type
+        _cmpwi(0, LIST_TERMINATOR),
+        ("beq", "done"),                # end of list, nothing qualified
+        _cmpwi(0, NODE_TYPE_LEAF),
+        ("bne", "next"),                # a nested branch is not a choice
+
+        # Which level this node answers to. node[13] is only a level id on
+        # nodes mechanic_world_map_variations wrote; on a vanilla node +13 is
+        # still the game's signed label-Y offset, and node[15] being 0 is
+        # what says so.
+        _lbz(6, 15, 4),                 # variation number
+        _lbz(8, 1, 4),                  # vanilla: the level it enters
+        _cmpwi(6, 0),
+        ("beq", "have_level"),
+        _lbz(8, 13, 4),                 # ours: the accounted-against level
+        ("label", "have_level"),
+
+        _lis(3, (LEVEL_RECORD_BASE >> 16) & 0xFFFF),
+        _ori(3, 3, LEVEL_RECORD_BASE & 0xFFFF),
+        _rlwinm(0, 8, 6, 0, 25),        # level * 0x40
+        _add(3, 3, 0),                  # r3 = the level's record
+        _lbz(0, 2, 3),
+        _rlwinm(0, 0, 25, 31, 31),      # bit 7 = shown on the map
+        _cmpwi(0, 0),
+        ("beq", "next"),                # the level is not unlocked yet
+    ] + progress_test + [
+        ("label", "found"),
+        _mr(5, 4),
+        ("b", "done"),
+
+        ("label", "next"),
+        _addi(9, 9, -1),
+        _cmpwi(9, 0),
+        ("beq", "done"),
+        _addi(4, 4, NODE_SIZE),
+        ("b", "loop"),
+
+        ("label", "done"),
+        _lwz(4, 8, 1),
+        _lwz(6, 12, 1),
+        _lwz(8, 16, 1),
+        _lwz(9, 20, 1),
+        _addi(1, 1, 32),
+        _stw(5, SUBMENU_SELECTION_FIELD, 7),   # the store we replaced
+        _blr(),
+    ]
+
+    stub = _emit_stub(patcher, code)
+    patcher.patch_word(SUBMENU_SELECT_SITE,
+                       patcher.make_bl(SUBMENU_SELECT_SITE, stub))
+    logger.info(
+        f"[mechanic_code_modifications] submenu default-selection guard at "
+        f"{hex(SUBMENU_SELECT_SITE)} -> stub {hex(stub)}"
+        + ("" if LEVEL_PROGRESS else " (no level_progress; drawn-state test only)")
+    )
+    return stub
+
+
 def apply(patcher):
     for addr, new_instruction in PATCHES:
         patcher.patch_word(addr, new_instruction)
@@ -520,3 +860,5 @@ def apply(patcher):
 
     _apply_custom_prices(patcher)
     _retarget_bhashea_gate(patcher)
+    _guard_combo_icon_loads(patcher)
+    _select_first_available_submenu_entry(patcher)
